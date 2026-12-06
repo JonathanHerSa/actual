@@ -72,4 +72,46 @@ describe('batchUpdateTransactions', () => {
     );
     expect(updated?.notes).toBe('hello');
   });
+
+  it('links both sides once when both transactions are updated in the same batch with linkExistingTransfers', async () => {
+    await db.insertAccount({ id: 'acct-a', name: 'A' });
+    await db.insertAccount({ id: 'acct-b', name: 'B' });
+    const transferPayeeA = await db.insertPayee({
+      name: '',
+      transfer_acct: 'acct-a',
+    });
+    const transferPayeeB = await db.insertPayee({
+      name: '',
+      transfer_acct: 'acct-b',
+    });
+
+    await db.insertTransaction({
+      id: 'tx-a',
+      account: 'acct-a',
+      amount: 2500,
+      date: '2024-03-10',
+    });
+    await db.insertTransaction({
+      id: 'tx-b',
+      account: 'acct-b',
+      amount: -2500,
+      date: '2024-03-10',
+    });
+
+    await batchUpdateTransactions({
+      updated: [
+        { id: 'tx-a', payee: transferPayeeB },
+        { id: 'tx-b', payee: transferPayeeA },
+      ],
+      linkExistingTransfers: true,
+    });
+
+    const rows = await db.all<{ id: string; transfer_id: string | null }>(
+      'SELECT id, transfer_id FROM v_transactions_internal WHERE tombstone = 0 ORDER BY id',
+    );
+    expect(rows).toEqual([
+      { id: 'tx-a', transfer_id: 'tx-b' },
+      { id: 'tx-b', transfer_id: 'tx-a' },
+    ]);
+  });
 });

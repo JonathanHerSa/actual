@@ -1,5 +1,6 @@
 // @ts-strict-ignore
 import * as db from '#server/db';
+import type { TransactionEntity } from '#types/models';
 
 import { runRules } from './transaction-rules';
 
@@ -151,7 +152,92 @@ export async function onDelete(transaction) {
   }
 }
 
-export async function onUpdate(transaction) {
+async function findMatchingTransferCandidate(
+  transaction: TransactionEntity,
+  transferredAccount: string,
+): Promise<TransactionEntity | null> {
+  if (
+    transaction.is_parent ||
+    transaction.is_child ||
+    transaction.reconciled ||
+    transaction.transfer_id ||
+    !transaction.date ||
+    transaction.account === transferredAccount
+  ) {
+    return null;
+  }
+
+  const candidates = await db.selectWithSchema(
+    'transactions',
+    `SELECT * FROM v_transactions
+     WHERE account = ?
+       AND date = ?
+       AND amount = ?
+       AND id != ?
+       AND transfer_id IS NULL
+       AND is_parent = 0
+       AND is_child = 0
+       AND reconciled = 0
+       AND IFNULL(starting_balance_flag, 0) = 0`,
+    [
+      transferredAccount,
+      db.toDateRepr(transaction.date),
+      -transaction.amount,
+      transaction.id,
+    ],
+  );
+
+  return candidates.length === 1 ? candidates[0] : null;
+}
+
+export async function linkTransfer(
+  transaction: TransactionEntity,
+  candidate: TransactionEntity,
+  transferredAccount: string,
+) {
+  const fromPayee = await getPayee(transaction.account);
+  if (!fromPayee) {
+    return addTransfer(transaction, transferredAccount);
+  }
+
+  const candidateUpdate: Partial<TransactionEntity> & { id: string } = {
+    id: candidate.id,
+    payee: fromPayee.id,
+    transfer_id: transaction.id,
+  };
+  if (!candidate.notes && transaction.notes) {
+    candidateUpdate.notes = transaction.notes;
+  }
+  if (!candidate.schedule && transaction.schedule) {
+    candidateUpdate.schedule = transaction.schedule;
+  }
+  await db.updateTransaction(candidateUpdate);
+
+  const transactionUpdate: Partial<TransactionEntity> & { id: string } = {
+    id: transaction.id,
+    transfer_id: candidate.id,
+  };
+  if (!transaction.schedule && candidate.schedule) {
+    transactionUpdate.schedule = candidate.schedule;
+  }
+  await db.updateTransaction(transactionUpdate);
+
+  const categoryCleared = await clearCategory(
+    { ...transaction, transfer_id: candidate.id },
+    transferredAccount,
+  );
+
+  return {
+    id: transaction.id,
+    transfer_id: candidate.id,
+    ...(categoryCleared ? { category: null } : {}),
+  };
+}
+
+export async function onUpdate(
+  transaction,
+  { linkExisting = false }: { linkExisting?: boolean } = {},
+) {
   const transferredAccount = await getTransferredAccount(transaction);
 
   if (transaction.is_parent) {
@@ -159,6 +245,15 @@ export async function onUpdate(transaction) {
   }
 
   if (transferredAccount && !transaction.transfer_id) {
+    if (linkExisting) {
+      const candidate = await findMatchingTransferCandidate(
+        transaction,
+        transferredAccount,
+      );
+      if (candidate) {
+        return linkTransfer(transaction, candidate, transferredAccount);
+      }
+    }
     return addTransfer(transaction, transferredAccount);
   }
 
